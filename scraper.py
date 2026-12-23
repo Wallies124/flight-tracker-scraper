@@ -10,9 +10,16 @@ from fast_flights import FlightQuery, Passengers, create_query, get_flights
 APPS_SCRIPT_URL = os.environ.get("APPS_SCRIPT_URL", "").strip()
 API_TOKEN = os.environ.get("API_TOKEN", "").strip()
 
+CURRENCY_SYMBOLS = {
+    "ZAR": r"(?:ZAR|R)\s?",
+    "USD": r"(?:USD|\$)\s?",
+    "EUR": r"(?:EUR|€)\s?",
+    "GBP": r"(?:GBP|£)\s?",
+}
+
 
 def parse_price(price_val):
-    """Extract numeric price from strings like 'ZAR 1,234', '$450', or raw ints."""
+    """Extract numeric price from strings like 'ZAR 1,234', 'R 2,450', or raw ints."""
     if isinstance(price_val, (int, float)):
         return int(price_val)
     if not price_val:
@@ -22,7 +29,6 @@ def parse_price(price_val):
 
 
 def parse_duration_minutes(duration_str):
-    """Convert strings like '2 hr 15 min' to total minutes."""
     if not duration_str:
         return ""
     if isinstance(duration_str, int):
@@ -47,7 +53,6 @@ def fetch_active_routes():
 
 
 def extract_flights_list(result):
-    """Handle fast-flights returning either a list or a Result object with .flights."""
     if result is None:
         return []
     if isinstance(result, list):
@@ -61,7 +66,7 @@ def extract_flights_list(result):
 
 
 def fallback_regex_scrape(origin, dest, dep_date, ret_date, currency):
-    """Fallback when fast-flights throws IndexError on Google's payload."""
+    """Extract lowest flight price directly from Google Flights' 1.8 MB HTML."""
     url = f"https://www.google.com/travel/flights?q=Flights+from+{origin}+to+{dest}+on+{dep_date}"
     if ret_date:
         url += f"+returning+{ret_date}"
@@ -76,32 +81,48 @@ def fallback_regex_scrape(origin, dest, dep_date, ret_date, currency):
         "Accept-Language": "en-US,en;q=0.9",
     }
     resp = requests.get(url, headers=headers, timeout=30)
-    print(f"  Fallback HTTP status: {resp.status_code}, bytes: {len(resp.text)}")
+    text = resp.text
+    print(f"  Fallback HTTP status: {resp.status_code}, bytes: {len(text)}")
 
-    if "Before you continue to Google" in resp.text:
-        print("  ! Google returned a cookie consent page to GitHub's IP.")
+    if "Before you continue to Google" in text:
+        print("  ! Google returned a cookie consent page.")
         return None
 
-    # Look for currency-formatted prices like "ZAR 1,850" or raw JSON price fields
-    patterns = [
-        rf"{re.escape(currency)}\s?([\d,]+)",
-        r'"price":(\d{3,6})',
-    ]
     found = []
-    for pat in patterns:
-        for m in re.findall(pat, resp.text):
-            val = parse_price(m)
-            if val and val >= 200:
-                found.append(val)
+
+    # Pattern 1: Google Flights aria-labels like "From 2450 South African rand"
+    for m in re.findall(r"From\s+([\d,\s]+?)\s+(?:South African rand|US dollars|euros|British pounds)", text, re.I):
+        val = parse_price(m)
+        if val and val >= 200:
+            found.append(val)
+
+    # Pattern 2: Visible currency text like "R2,450", "ZAR 2,450", "R\xa02,450"
+    sym_pat = CURRENCY_SYMBOLS.get(currency, rf"{re.escape(currency)}\s?")
+    for m in re.findall(rf"{sym_pat}([\d,]+(?:\s\d{{3}})*)", text):
+        val = parse_price(m)
+        if val and 200 <= val <= 500000:
+            found.append(val)
+
+    # Pattern 3: Non-breaking space variants inside spans like "R&nbsp;2,450"
+    text_unescaped = text.replace("&nbsp;", " ").replace("\\u00a0", " ")
+    for m in re.findall(rf"{sym_pat}([\d,]+)", text_unescaped):
+        val = parse_price(m)
+        if val and 200 <= val <= 500000:
+            found.append(val)
 
     if not found:
+        # Debug snippet to see how prices appear if still missed
+        sample = re.findall(r"rand|ZAR|round trip|lowest", text, re.I)
+        print(f"  ! Debug keyword hits in HTML: {sample[:10]}")
         return None
 
     lowest = min(found)
+    print(f"  Fallback found {len(found)} price candidates; min={lowest} (top 5: {sorted(set(found))[:5]})")
+
     return {
         "lowest_price": lowest,
         "currency": currency,
-        "airline": "Fallback (see Google Flights)",
+        "airline": "Google Flights",
         "stops": "",
         "duration_minutes": "",
         "flight_summary": f"{origin} -> {dest} ({dep_date}{(' / ' + ret_date) if ret_date else ''})",
@@ -175,7 +196,7 @@ def scrape_route(route):
                 "flight_summary": summary,
             }
     except IndexError:
-        print("  ! fast-flights parser hit IndexError (Google layout/consent change). Trying fallback...")
+        print("  ! fast-flights parser hit IndexError. Trying fallback...")
         fb = fallback_regex_scrape(origin, dest, dep_date, ret_date, currency)
         if fb:
             fb["route_id"] = route["id"]
