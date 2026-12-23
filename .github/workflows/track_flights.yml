@@ -1,0 +1,28 @@
+name: Track Flight Prices
+
+on:
+  schedule:
+    # Runs daily at 04:00 UTC (06:00 SAST)
+    - cron: '0 4 * * *'
+  workflow_dispatch: # Enables manual "Run workflow" button
+
+jobs:
+  scrape-flights:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run flight scraper
+        env:
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          API_TOKEN: ${{ secrets.API_TOKEN }}
+        run: python scraper.py
