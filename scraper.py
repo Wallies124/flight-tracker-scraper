@@ -2,6 +2,7 @@ import os
 import re
 import time
 import random
+import traceback
 from datetime import datetime, timezone
 import requests
 from fast_flights import FlightQuery, Passengers, create_query, get_flights
@@ -45,16 +46,33 @@ def fetch_active_routes():
     return data.get("routes", [])
 
 
+def extract_flights_list(result):
+    """Handle fast-flights returning either a list or a Result object with .flights."""
+    if result is None:
+        return []
+    if isinstance(result, list):
+        return result
+    if hasattr(result, "flights") and result.flights:
+        return list(result.flights)
+    try:
+        return list(result)
+    except TypeError:
+        return []
+
+
 def scrape_route(route):
     origin = str(route["origin"]).strip().upper()
     dest = str(route["destination"]).strip().upper()
-    dep_date = str(route["departure_date"])[:10]
-    ret_date = str(route.get("return_date", ""))[:10]
+    dep_date = str(route.get("departure_date", "")).strip()[:10]
+    ret_date = str(route.get("return_date", "")).strip()[:10]
     trip_type = str(route.get("trip_type", "round-trip")).strip().lower()
     seat_class = str(route.get("seat_class", "economy")).strip().lower()
     adults = int(route.get("adults") or 1)
     currency = str(route.get("currency", "ZAR")).strip().upper()
     max_stops_raw = route.get("max_stops")
+
+    if not dep_date:
+        raise ValueError(f"Missing departure_date for route {route.get('id')}")
 
     flight_queries = [
         FlightQuery(date=dep_date, from_airport=origin, to_airport=dest)
@@ -77,13 +95,16 @@ def scrape_route(route):
     if max_stops_raw not in (None, ""):
         kwargs["max_stops"] = int(max_stops_raw)
 
+    print(f"  Querying: {origin}->{dest} | {ff_trip} | dep={dep_date} ret={ret_date or 'N/A'} | {seat_class} | {currency}")
+
     query = create_query(**kwargs)
-    flights = get_flights(query)
+    raw_result = get_flights(query)
+    flights = extract_flights_list(raw_result)
 
     if not flights:
+        print(f"  ! Raw result empty or unrecognized: {type(raw_result).__name__}")
         return None
 
-    # Find cheapest valid flight
     cheapest = None
     cheapest_price = None
     for f in flights:
@@ -95,8 +116,7 @@ def scrape_route(route):
     if not cheapest:
         return None
 
-    # Normalize fields across fast-flights versions
-    airline = getattr(cheapest, "name", "") or ", ".join(getattr(cheapest, "airlines", []))
+    airline = getattr(cheapest, "name", "") or ", ".join(getattr(cheapest, "airlines", []) or [])
     stops = getattr(cheapest, "stops", "")
     duration = parse_duration_minutes(getattr(cheapest, "duration", ""))
     dep_time = getattr(cheapest, "departure", "")
@@ -146,6 +166,7 @@ def main():
                 print(f"  ! No priced flights returned for {rid}")
         except Exception as e:
             print(f"  ✗ Error scraping {rid}: {e}")
+            traceback.print_exc()
 
         if i < len(routes) - 1:
             time.sleep(random.uniform(3, 7))
