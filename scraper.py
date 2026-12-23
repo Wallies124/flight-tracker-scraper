@@ -66,7 +66,7 @@ def scrape_route_playwright(page, route):
     url = build_google_flights_url(origin, dest, dep_date, ret_date, trip_type, seat_class, adults, currency)
     print(f"  Opening: {url}")
 
-    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    page.goto(url, wait_until="networkidle", timeout=60000)
 
     # Dismiss cookie consent dialog if Google shows one
     for btn_text in ["Accept all", "Reject all", "I agree"]:
@@ -74,64 +74,65 @@ def scrape_route_playwright(page, route):
             btn = page.get_by_role("button", name=btn_text)
             if btn.first.is_visible(timeout=2000):
                 btn.first.click()
-                page.wait_for_timeout(1500)
+                page.wait_for_load_state("networkidle", timeout=15000)
                 break
         except Exception:
             pass
 
-    # Wait for flight result list items to appear
-    try:
-        page.wait_for_selector("ul li div[role='link'], li.pIav2d", timeout=20000)
-    except Exception:
-        page.wait_for_timeout(4000)
+    page.wait_for_timeout(4000)
 
-    # Extract real rendered flight cards
-    cards = page.locator("li.pIav2d")
-    count = cards.count()
-    print(f"  Found {count} rendered flight card(s).")
+    # Log page title so we know whether Google rendered results or a consent/block page
+    print(f"  Page title: {page.title()}")
+
+    # Semantic selector: any <li> on the page that contains a flight duration or price
+    items = page.locator("li")
+    total_li = items.count()
+    print(f"  Scanning {total_li} <li> element(s)...")
 
     parsed_flights = []
-    for i in range(min(count, 25)):
-        card = cards.nth(i)
-        card_text = card.inner_text()
-        if not card_text:
+    for i in range(total_li):
+        card_text = ""
+        try:
+            card_text = items.nth(i).inner_text(timeout=500)
+        except Exception:
             continue
 
-        # Grab aria-label from the card or its price element for high accuracy
+        if not card_text or len(card_text) < 20:
+            continue
+
+        # Must look like a flight row: has a duration (e.g. "2 hr 10 min") AND a time range
+        dur_match = re.search(r"(\d+\s*hr(?:\s*\d+\s*min)?|\d+\s*min)", card_text, re.I)
+        time_match = re.search(r"(\d{1,2}:\d{2}(?:\s?[AP]M)?)\s*[–-]\s*(\d{1,2}:\d{2}(?:\s?[AP]M)?)", card_text)
+        if not dur_match or not time_match:
+            continue
+
         lines = [ln.strip() for ln in card_text.splitlines() if ln.strip()]
 
         # Find price in card lines (e.g. "ZAR 2,896", "R 2,896", "$450")
         price_val = None
         for ln in reversed(lines):
-            m = re.search(rf"(?:{re.escape(currency)}|R|\$|€|£)\s*([\d,]+)", ln)
+            m = re.search(rf"(?:{re.escape(currency)}|R|\$|€|£)\s*([\d,\s]+)", ln)
             if m:
                 val = parse_price(m.group(1))
-                if val and val >= 200:
+                if val and 200 <= val <= 500000:
                     price_val = val
                     break
 
         if not price_val:
             continue
 
-        # Parse time range (e.g. "06:15 – 08:25" or "6:15 AM – 8:25 AM")
-        time_match = re.search(r"(\d{1,2}:\d{2}(?:\s?[AP]M)?)\s*[–-]\s*(\d{1,2}:\d{2}(?:\s?[AP]M)?)", card_text)
-        times_str = f"{time_match.group(1)} - {time_match.group(2)}" if time_match else ""
+        times_str = f"{time_match.group(1)} - {time_match.group(2)}"
+        duration_min = parse_duration_minutes(dur_match.group(1))
 
-        # Parse duration
-        dur_match = re.search(r"(\d+\s*hr(?:\s*\d+\s*min)?|\d+\s*min)", card_text, re.I)
-        duration_min = parse_duration_minutes(dur_match.group(1)) if dur_match else ""
-
-        # Parse stops
         if re.search(r"\bNonstop\b", card_text, re.I):
             stops = 0
         else:
             st_match = re.search(r"(\d+)\s*stop", card_text, re.I)
             stops = int(st_match.group(1)) if st_match else ""
 
-        # Airline is typically the line right after the times, or a short non-numeric line
         airline = ""
         for ln in lines:
-            if any(skip in ln.lower() for skip in ["hr", "min", "nonstop", "stop", "kg co", "round trip", "one way", "zar", "r ", "$", "€", "£"]):
+            if any(skip in ln.lower() for skip in ["hr", "min", "nonstop", "stop", "kg co", "round trip", "one way", "zar", "r ", "$", "€", "£", "emissions"]):
                 continue
             if re.search(r"\d{1,2}:\d{2}", ln):
                 continue
@@ -152,10 +153,16 @@ def scrape_route_playwright(page, route):
         })
 
     if not parsed_flights:
+        # Print a short debug sample of body text so we can see what's on the page
+        try:
+            body_preview = page.locator("body").inner_text(timeout=3000)[:400].replace("\n", " | ")
+            print(f"  ! Body preview: {body_preview}")
+        except Exception:
+            pass
         return None
 
-    cheapest = min(parsed_flights, key=lambda x: x["lowest_price"])
-    return cheapest
+    print(f"  Parsed {len(parsed_flights)} flight option(s).")
+    return min(parsed_flights, key=lambda x: x["lowest_price"])
 
 
 def post_results(results):
