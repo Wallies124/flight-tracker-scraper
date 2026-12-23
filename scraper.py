@@ -110,7 +110,6 @@ def fallback_regex_scrape(origin, dest, dep_date, ret_date, currency):
             found.append(val)
 
     if not found:
-        # Show the exact context around the first 'rand' hit so we can match it cleanly
         m = re.search(r".{0,40}rand.{0,40}", text, re.I)
         print(f"  ! Debug snippet around 'rand': {repr(m.group(0)) if m else 'None'}")
         return None
@@ -194,14 +193,14 @@ def scrape_route(route):
                 "duration_minutes": duration,
                 "flight_summary": summary,
             }
-    except IndexError:
-        print("  ! fast-flights parser hit IndexError. Trying fallback...")
-        fb = fallback_regex_scrape(origin, dest, dep_date, ret_date, currency)
-        if fb:
-            fb["route_id"] = route["id"]
-            return fb
-        return None
+    except Exception as e:
+        print(f"  ! fast-flights failed ({type(e).__name__}: {e}). Trying fallback...")
 
+    # Always fall back to direct HTML scrape if fast-flights returned nothing or errored
+    fb = fallback_regex_scrape(origin, dest, dep_date, ret_date, currency)
+    if fb:
+        fb["route_id"] = route["id"]
+        return fb
     return None
 
 
