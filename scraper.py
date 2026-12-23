@@ -66,7 +66,7 @@ def extract_flights_list(result):
 
 
 def fallback_regex_scrape(origin, dest, dep_date, ret_date, currency):
-    """Extract lowest flight price directly from Google Flights' 1.8 MB HTML."""
+    """Extract lowest flight price directly from Google Flights' HTML."""
     url = f"https://www.google.com/travel/flights?q=Flights+from+{origin}+to+{dest}+on+{dep_date}"
     if ret_date:
         url += f"+returning+{ret_date}"
@@ -81,7 +81,7 @@ def fallback_regex_scrape(origin, dest, dep_date, ret_date, currency):
         "Accept-Language": "en-US,en;q=0.9",
     }
     resp = requests.get(url, headers=headers, timeout=30)
-    text = resp.text
+    text = resp.text.replace("&nbsp;", " ").replace("\\u00a0", " ")
     print(f"  Fallback HTTP status: {resp.status_code}, bytes: {len(text)}")
 
     if "Before you continue to Google" in text:
@@ -90,30 +90,29 @@ def fallback_regex_scrape(origin, dest, dep_date, ret_date, currency):
 
     found = []
 
-    # Pattern 1: Google Flights aria-labels like "From 2450 South African rand"
-    for m in re.findall(r"From\s+([\d,\s]+?)\s+(?:South African rand|US dollars|euros|British pounds)", text, re.I):
-        val = parse_price(m)
-        if val and val >= 200:
-            found.append(val)
-
-    # Pattern 2: Visible currency text like "R2,450", "ZAR 2,450", "R\xa02,450"
-    sym_pat = CURRENCY_SYMBOLS.get(currency, rf"{re.escape(currency)}\s?")
-    for m in re.findall(rf"{sym_pat}([\d,]+(?:\s\d{{3}})*)", text):
+    # Pattern 1: Any number followed by currency name (e.g. "2,450 South African rand")
+    for m in re.findall(r"([\d,]+)\s+(?:South African rand|rand|US dollars|euros|British pounds)", text, re.I):
         val = parse_price(m)
         if val and 200 <= val <= 500000:
             found.append(val)
 
-    # Pattern 3: Non-breaking space variants inside spans like "R&nbsp;2,450"
-    text_unescaped = text.replace("&nbsp;", " ").replace("\\u00a0", " ")
-    for m in re.findall(rf"{sym_pat}([\d,]+)", text_unescaped):
+    # Pattern 2: Visible currency symbol/code (e.g. "R2,450", "ZAR 2,450")
+    sym_pat = CURRENCY_SYMBOLS.get(currency, rf"{re.escape(currency)}\s?")
+    for m in re.findall(rf"{sym_pat}([\d,]+)", text):
+        val = parse_price(m)
+        if val and 200 <= val <= 500000:
+            found.append(val)
+
+    # Pattern 3: Google Flights JSON price arrays like [[null,2450]]
+    for m in re.findall(r"\[\[null,(\d{3,6})\]", text):
         val = parse_price(m)
         if val and 200 <= val <= 500000:
             found.append(val)
 
     if not found:
-        # Debug snippet to see how prices appear if still missed
-        sample = re.findall(r"rand|ZAR|round trip|lowest", text, re.I)
-        print(f"  ! Debug keyword hits in HTML: {sample[:10]}")
+        # Show the exact context around the first 'rand' hit so we can match it cleanly
+        m = re.search(r".{0,40}rand.{0,40}", text, re.I)
+        print(f"  ! Debug snippet around 'rand': {repr(m.group(0)) if m else 'None'}")
         return None
 
     lowest = min(found)
