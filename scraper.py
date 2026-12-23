@@ -2,41 +2,42 @@ import os
 import re
 import time
 import random
-import traceback
 from datetime import datetime, timezone
 import requests
-from fast_flights import FlightQuery, Passengers, create_query, get_flights
+from playwright.sync_api import sync_playwright
 
 APPS_SCRIPT_URL = os.environ.get("APPS_SCRIPT_URL", "").strip()
 API_TOKEN = os.environ.get("API_TOKEN", "").strip()
 
-CURRENCY_SYMBOLS = {
-    "ZAR": r"(?:ZAR|R)\s?",
-    "USD": r"(?:USD|\$)\s?",
-    "EUR": r"(?:EUR|€)\s?",
-    "GBP": r"(?:GBP|£)\s?",
-}
 
-
-def parse_price(price_val):
-    """Extract numeric price from strings like 'ZAR 1,234', 'R 2,450', or raw ints."""
-    if isinstance(price_val, (int, float)):
-        return int(price_val)
-    if not price_val:
+def parse_price(text):
+    if not text:
         return None
-    digits = re.sub(r"[^\d]", "", str(price_val))
+    digits = re.sub(r"[^\d]", "", str(text))
     return int(digits) if digits else None
 
 
 def parse_duration_minutes(duration_str):
     if not duration_str:
         return ""
-    if isinstance(duration_str, int):
-        return duration_str
-    hours = re.search(r"(\d+)\s*h", str(duration_str))
-    mins = re.search(r"(\d+)\s*m", str(duration_str))
+    hours = re.search(r"(\d+)\s*h", str(duration_str), re.I)
+    mins = re.search(r"(\d+)\s*m", str(duration_str), re.I)
     total = (int(hours.group(1)) * 60 if hours else 0) + (int(mins.group(1)) if mins else 0)
     return total if total > 0 else str(duration_str)
+
+
+def build_google_flights_url(origin, dest, dep_date, ret_date, trip_type, seat_class, adults, currency):
+    url = f"https://www.google.com/travel/flights?q=Flights+from+{origin}+to+{dest}+on+{dep_date}"
+    if trip_type == "round-trip" and ret_date:
+        url += f"+returning+{ret_date}"
+    else:
+        url += "+one+way"
+    if seat_class and seat_class != "economy":
+        url += f"+{seat_class.replace('-', '+')}"
+    if adults > 1:
+        url += f"+{adults}+adults"
+    url += f"&curr={currency}&hl=en"
+    return url
 
 
 def fetch_active_routes():
@@ -52,82 +53,7 @@ def fetch_active_routes():
     return data.get("routes", [])
 
 
-def extract_flights_list(result):
-    if result is None:
-        return []
-    if isinstance(result, list):
-        return result
-    if hasattr(result, "flights") and result.flights:
-        return list(result.flights)
-    try:
-        return list(result)
-    except TypeError:
-        return []
-
-
-def fallback_regex_scrape(origin, dest, dep_date, ret_date, currency):
-    """Extract lowest flight price directly from Google Flights' HTML."""
-    url = f"https://www.google.com/travel/flights?q=Flights+from+{origin}+to+{dest}+on+{dep_date}"
-    if ret_date:
-        url += f"+returning+{ret_date}"
-    url += f"&curr={currency}&hl=en"
-
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-    resp = requests.get(url, headers=headers, timeout=30)
-    text = resp.text.replace("&nbsp;", " ").replace("\\u00a0", " ")
-    print(f"  Fallback HTTP status: {resp.status_code}, bytes: {len(text)}")
-
-    if "Before you continue to Google" in text:
-        print("  ! Google returned a cookie consent page.")
-        return None
-
-    found = []
-
-    # Pattern 1: Any number followed by currency name (e.g. "2,450 South African rand")
-    for m in re.findall(r"([\d,]+)\s+(?:South African rand|rand|US dollars|euros|British pounds)", text, re.I):
-        val = parse_price(m)
-        if val and 200 <= val <= 500000:
-            found.append(val)
-
-    # Pattern 2: Visible currency symbol/code (e.g. "R2,450", "ZAR 2,450")
-    sym_pat = CURRENCY_SYMBOLS.get(currency, rf"{re.escape(currency)}\s?")
-    for m in re.findall(rf"{sym_pat}([\d,]+)", text):
-        val = parse_price(m)
-        if val and 200 <= val <= 500000:
-            found.append(val)
-
-    # Pattern 3: Google Flights JSON price arrays like [[null,2450]]
-    for m in re.findall(r"\[\[null,(\d{3,6})\]", text):
-        val = parse_price(m)
-        if val and 200 <= val <= 500000:
-            found.append(val)
-
-    if not found:
-        m = re.search(r".{0,40}rand.{0,40}", text, re.I)
-        print(f"  ! Debug snippet around 'rand': {repr(m.group(0)) if m else 'None'}")
-        return None
-
-    lowest = min(found)
-    print(f"  Fallback found {len(found)} price candidates; min={lowest} (top 5: {sorted(set(found))[:5]})")
-
-    return {
-        "lowest_price": lowest,
-        "currency": currency,
-        "airline": "Google Flights",
-        "stops": "",
-        "duration_minutes": "",
-        "flight_summary": f"{origin} -> {dest} ({dep_date}{(' / ' + ret_date) if ret_date else ''})",
-    }
-
-
-def scrape_route(route):
+def scrape_route_playwright(page, route):
     origin = str(route["origin"]).strip().upper()
     dest = str(route["destination"]).strip().upper()
     dep_date = str(route.get("departure_date", "")).strip()[:10]
@@ -136,72 +62,100 @@ def scrape_route(route):
     seat_class = str(route.get("seat_class", "economy")).strip().lower()
     adults = int(route.get("adults") or 1)
     currency = str(route.get("currency", "ZAR")).strip().upper()
-    max_stops_raw = route.get("max_stops")
 
-    if not dep_date:
-        raise ValueError(f"Missing departure_date for route {route.get('id')}")
+    url = build_google_flights_url(origin, dest, dep_date, ret_date, trip_type, seat_class, adults, currency)
+    print(f"  Opening: {url}")
 
-    flight_queries = [
-        FlightQuery(date=dep_date, from_airport=origin, to_airport=dest)
-    ]
-    if trip_type == "round-trip" and ret_date:
-        flight_queries.append(
-            FlightQuery(date=ret_date, from_airport=dest, to_airport=origin)
-        )
-        ff_trip = "round-trip"
-    else:
-        ff_trip = "one-way"
+    page.goto(url, wait_until="domcontentloaded", timeout=60000)
 
-    kwargs = {
-        "flights": flight_queries,
-        "seat": seat_class,
-        "trip": ff_trip,
-        "passengers": Passengers(adults=adults),
-        "currency": currency,
-    }
-    if max_stops_raw not in (None, ""):
-        kwargs["max_stops"] = int(max_stops_raw)
+    # Dismiss cookie consent dialog if Google shows one
+    for btn_text in ["Accept all", "Reject all", "I agree"]:
+        try:
+            btn = page.get_by_role("button", name=btn_text)
+            if btn.first.is_visible(timeout=2000):
+                btn.first.click()
+                page.wait_for_timeout(1500)
+                break
+        except Exception:
+            pass
 
-    print(f"  Querying: {origin}->{dest} | {ff_trip} | dep={dep_date} ret={ret_date or 'N/A'} | {seat_class} | {currency}")
-
+    # Wait for flight result list items to appear
     try:
-        query = create_query(**kwargs)
-        raw_result = get_flights(query)
-        flights = extract_flights_list(raw_result)
+        page.wait_for_selector("ul li div[role='link'], li.pIav2d", timeout=20000)
+    except Exception:
+        page.wait_for_timeout(4000)
 
-        cheapest = None
-        cheapest_price = None
-        for f in flights:
-            p = parse_price(getattr(f, "price", None))
-            if p and p > 0 and (cheapest_price is None or p < cheapest_price):
-                cheapest = f
-                cheapest_price = p
+    # Extract real rendered flight cards
+    cards = page.locator("li.pIav2d")
+    count = cards.count()
+    print(f"  Found {count} rendered flight card(s).")
 
-        if cheapest:
-            airline = getattr(cheapest, "name", "") or ", ".join(getattr(cheapest, "airlines", []) or [])
-            stops = getattr(cheapest, "stops", "")
-            duration = parse_duration_minutes(getattr(cheapest, "duration", ""))
-            dep_time = getattr(cheapest, "departure", "")
-            arr_time = getattr(cheapest, "arrival", "")
-            summary = f"{origin} {dep_time} -> {dest} {arr_time}".strip()
-            return {
-                "route_id": route["id"],
-                "lowest_price": cheapest_price,
-                "currency": currency,
-                "airline": str(airline),
-                "stops": stops,
-                "duration_minutes": duration,
-                "flight_summary": summary,
-            }
-    except Exception as e:
-        print(f"  ! fast-flights failed ({type(e).__name__}: {e}). Trying fallback...")
+    parsed_flights = []
+    for i in range(min(count, 25)):
+        card = cards.nth(i)
+        card_text = card.inner_text()
+        if not card_text:
+            continue
 
-    # Always fall back to direct HTML scrape if fast-flights returned nothing or errored
-    fb = fallback_regex_scrape(origin, dest, dep_date, ret_date, currency)
-    if fb:
-        fb["route_id"] = route["id"]
-        return fb
-    return None
+        # Grab aria-label from the card or its price element for high accuracy
+        lines = [ln.strip() for ln in card_text.splitlines() if ln.strip()]
+
+        # Find price in card lines (e.g. "ZAR 2,896", "R 2,896", "$450")
+        price_val = None
+        for ln in reversed(lines):
+            m = re.search(rf"(?:{re.escape(currency)}|R|\$|€|£)\s*([\d,]+)", ln)
+            if m:
+                val = parse_price(m.group(1))
+                if val and val >= 200:
+                    price_val = val
+                    break
+
+        if not price_val:
+            continue
+
+        # Parse time range (e.g. "06:15 – 08:25" or "6:15 AM – 8:25 AM")
+        time_match = re.search(r"(\d{1,2}:\d{2}(?:\s?[AP]M)?)\s*[–-]\s*(\d{1,2}:\d{2}(?:\s?[AP]M)?)", card_text)
+        times_str = f"{time_match.group(1)} - {time_match.group(2)}" if time_match else ""
+
+        # Parse duration
+        dur_match = re.search(r"(\d+\s*hr(?:\s*\d+\s*min)?|\d+\s*min)", card_text, re.I)
+        duration_min = parse_duration_minutes(dur_match.group(1)) if dur_match else ""
+
+        # Parse stops
+        if re.search(r"\bNonstop\b", card_text, re.I):
+            stops = 0
+        else:
+            st_match = re.search(r"(\d+)\s*stop", card_text, re.I)
+            stops = int(st_match.group(1)) if st_match else ""
+
+        # Airline is typically the line right after the times, or a short non-numeric line
+        airline = ""
+        for ln in lines:
+            if any(skip in ln.lower() for skip in ["hr", "min", "nonstop", "stop", "kg co", "round trip", "one way", "zar", "r ", "$", "€", "£"]):
+                continue
+            if re.search(r"\d{1,2}:\d{2}", ln):
+                continue
+            if len(ln) >= 2:
+                airline = ln
+                break
+
+        summary = f"{times_str} | {airline} | {url}".strip(" |")
+        parsed_flights.append({
+            "route_id": route["id"],
+            "lowest_price": price_val,
+            "currency": currency,
+            "airline": airline or "Unknown",
+            "stops": stops,
+            "duration_minutes": duration_min,
+            "flight_summary": summary,
+            "url": url,
+        })
+
+    if not parsed_flights:
+        return None
+
+    cheapest = min(parsed_flights, key=lambda x: x["lowest_price"])
+    return cheapest
 
 
 def post_results(results):
@@ -221,25 +175,44 @@ def main():
     print(f"[{datetime.now(timezone.utc).isoformat()}] Fetching active routes...")
     routes = fetch_active_routes()
     print(f"Found {len(routes)} active route(s).")
+    if not routes:
+        return
 
     results = []
-    for i, route in enumerate(routes):
-        rid = route.get("id")
-        pair = f"{route.get('origin')}->{route.get('destination')}"
-        print(f"Checking {rid} ({pair})...")
-        try:
-            res = scrape_route(route)
-            if res:
-                print(f"  ✓ Cheapest: {res['currency']} {res['lowest_price']} ({res['airline']})")
-                results.append(res)
-            else:
-                print(f"  ! No priced flights returned for {rid}")
-        except Exception as e:
-            print(f"  ✗ Error scraping {rid}: {e}")
-            traceback.print_exc()
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            ),
+            locale="en-US",
+            viewport={"width": 1280, "height": 900},
+        )
+        page = context.new_page()
 
-        if i < len(routes) - 1:
-            time.sleep(random.uniform(3, 7))
+        for i, route in enumerate(routes):
+            rid = route.get("id")
+            pair = f"{route.get('origin')}->{route.get('destination')}"
+            print(f"Checking {rid} ({pair})...")
+            try:
+                res = scrape_route_playwright(page, route)
+                if res:
+                    print(
+                        f"  ✓ Cheapest: {res['currency']} {res['lowest_price']} | "
+                        f"{res['airline']} | stops={res['stops']} | {res['duration_minutes']} min"
+                    )
+                    results.append(res)
+                else:
+                    print(f"  ! No rendered flight cards parsed for {rid}")
+            except Exception as e:
+                print(f"  ✗ Error scraping {rid}: {e}")
+
+            if i < len(routes) - 1:
+                time.sleep(random.uniform(3, 6))
+
+        browser.close()
 
     if results:
         print(f"Posting {len(results)} result(s) to Google Sheet...")
