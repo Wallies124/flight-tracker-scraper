@@ -60,6 +60,54 @@ def extract_flights_list(result):
         return []
 
 
+def fallback_regex_scrape(origin, dest, dep_date, ret_date, currency):
+    """Fallback when fast-flights throws IndexError on Google's payload."""
+    url = f"https://www.google.com/travel/flights?q=Flights+from+{origin}+to+{dest}+on+{dep_date}"
+    if ret_date:
+        url += f"+returning+{ret_date}"
+    url += f"&curr={currency}&hl=en"
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    resp = requests.get(url, headers=headers, timeout=30)
+    print(f"  Fallback HTTP status: {resp.status_code}, bytes: {len(resp.text)}")
+
+    if "Before you continue to Google" in resp.text:
+        print("  ! Google returned a cookie consent page to GitHub's IP.")
+        return None
+
+    # Look for currency-formatted prices like "ZAR 1,850" or raw JSON price fields
+    patterns = [
+        rf"{re.escape(currency)}\s?([\d,]+)",
+        r'"price":(\d{3,6})',
+    ]
+    found = []
+    for pat in patterns:
+        for m in re.findall(pat, resp.text):
+            val = parse_price(m)
+            if val and val >= 200:
+                found.append(val)
+
+    if not found:
+        return None
+
+    lowest = min(found)
+    return {
+        "lowest_price": lowest,
+        "currency": currency,
+        "airline": "Fallback (see Google Flights)",
+        "stops": "",
+        "duration_minutes": "",
+        "flight_summary": f"{origin} -> {dest} ({dep_date}{(' / ' + ret_date) if ret_date else ''})",
+    }
+
+
 def scrape_route(route):
     origin = str(route["origin"]).strip().upper()
     dest = str(route["destination"]).strip().upper()
@@ -97,41 +145,44 @@ def scrape_route(route):
 
     print(f"  Querying: {origin}->{dest} | {ff_trip} | dep={dep_date} ret={ret_date or 'N/A'} | {seat_class} | {currency}")
 
-    query = create_query(**kwargs)
-    raw_result = get_flights(query)
-    flights = extract_flights_list(raw_result)
+    try:
+        query = create_query(**kwargs)
+        raw_result = get_flights(query)
+        flights = extract_flights_list(raw_result)
 
-    if not flights:
-        print(f"  ! Raw result empty or unrecognized: {type(raw_result).__name__}")
+        cheapest = None
+        cheapest_price = None
+        for f in flights:
+            p = parse_price(getattr(f, "price", None))
+            if p and p > 0 and (cheapest_price is None or p < cheapest_price):
+                cheapest = f
+                cheapest_price = p
+
+        if cheapest:
+            airline = getattr(cheapest, "name", "") or ", ".join(getattr(cheapest, "airlines", []) or [])
+            stops = getattr(cheapest, "stops", "")
+            duration = parse_duration_minutes(getattr(cheapest, "duration", ""))
+            dep_time = getattr(cheapest, "departure", "")
+            arr_time = getattr(cheapest, "arrival", "")
+            summary = f"{origin} {dep_time} -> {dest} {arr_time}".strip()
+            return {
+                "route_id": route["id"],
+                "lowest_price": cheapest_price,
+                "currency": currency,
+                "airline": str(airline),
+                "stops": stops,
+                "duration_minutes": duration,
+                "flight_summary": summary,
+            }
+    except IndexError:
+        print("  ! fast-flights parser hit IndexError (Google layout/consent change). Trying fallback...")
+        fb = fallback_regex_scrape(origin, dest, dep_date, ret_date, currency)
+        if fb:
+            fb["route_id"] = route["id"]
+            return fb
         return None
 
-    cheapest = None
-    cheapest_price = None
-    for f in flights:
-        p = parse_price(getattr(f, "price", None))
-        if p and p > 0 and (cheapest_price is None or p < cheapest_price):
-            cheapest = f
-            cheapest_price = p
-
-    if not cheapest:
-        return None
-
-    airline = getattr(cheapest, "name", "") or ", ".join(getattr(cheapest, "airlines", []) or [])
-    stops = getattr(cheapest, "stops", "")
-    duration = parse_duration_minutes(getattr(cheapest, "duration", ""))
-    dep_time = getattr(cheapest, "departure", "")
-    arr_time = getattr(cheapest, "arrival", "")
-    summary = f"{origin} {dep_time} -> {dest} {arr_time}".strip()
-
-    return {
-        "route_id": route["id"],
-        "lowest_price": cheapest_price,
-        "currency": currency,
-        "airline": str(airline),
-        "stops": stops,
-        "duration_minutes": duration,
-        "flight_summary": summary,
-    }
+    return None
 
 
 def post_results(results):
